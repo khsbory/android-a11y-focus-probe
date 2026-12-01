@@ -2,6 +2,7 @@
 
 Public-facing summaries of the version notes previously kept in the README. Internal test cases and device details are omitted. This is a development history, not a list of published releases.
 
+- **Unreleased (TalkBack logger):** Replaced the speech logger with a hardened version: unit tests with synthetic data plus PowerShell script and fake-adb integration tests; a windowless launcher (`start-hidden.vbs`); stop only stops the logger it started and its own `adb` child; start is single-instance and validates Python; restart de-duplication state is validated and written atomically; leap-day and year-boundary handling. `ADB_PATH`, `ANDROID_SERIAL`, four-digit-year log parsing, `--state` and `--console` are kept. Compatibility: the logcat command now uses `-v time -v year talkback:V *:S`; with several devices attached and no `ANDROID_SERIAL`, nothing is recorded; `TALKBACK_ADB` and `TALKBACK_SERIAL` are accepted as fallbacks. The logger still records every app's speech; see its README for privacy notes.
 - **0.1.18:** Added an experimental gesture diagnostic for stale touch state. A gesture callback does not verify recovery; the in-app approach did not reliably resolve the reported symptom. The repository also added a separate local TalkBack speech logger and offline reporting support.
 - **0.1.17:** Added a stricter TalkBack-like node filter and an optional swipe traversal mode. Confirm actual announcements separately.
 - **0.1.16:** Included visible, meaningful controls even when some are marked unimportant for accessibility. Added synthetic test items.

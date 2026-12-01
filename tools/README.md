@@ -14,4 +14,4 @@ python -X utf8 tools/sweep_report.py --replay-sweep tools/tests/sweep_sample.jso
 python -X utf8 tools/talkback-logger/talkback_logger.py --replay tools/tests/log_sample.txt --out tools/tests/out/logger --today 2026-10-22
 ```
 
-The inputs are generated fixtures, not device recordings. The first replay produces reports in `tools/tests/out`; the second exercises the logger parser and writes only to its offline output folder. This does not validate live TalkBack behavior.
+For the logger's own unit and PowerShell tests, see the [TalkBack logger README](talkback-logger/README.md#tests). The inputs are generated fixtures, not device recordings. The first replay produces reports in `tools/tests/out`; the second exercises the logger parser and writes only to its offline output folder. This does not validate live TalkBack behavior.

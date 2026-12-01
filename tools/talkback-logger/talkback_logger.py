@@ -1,330 +1,345 @@
-# -*- coding: utf-8 -*-
-"""TalkBack speech logger.
+"""Local TalkBack speech recorder; Python standard library only.
 
-Follows `adb logcat -v time` of the connected phone (TalkBack log level VERBOSE)
-and appends every phrase TalkBack speaks to one file per day: logs/YYYY-MM-DD.txt
-(the date comes from the phone log time; midnight starts a new file).
+Follows `adb logcat` of one connected Android phone (TalkBack log output level
+VERBOSE) and appends every phrase TalkBack asks the speech engine to speak to
+one text file per day: logs/YYYY-MM-DD.txt (the date comes from the phone log
+time). Each line is `HH:MM:SS spoken phrase`.
 
-Output format inside each daily file (no date line, the file name is the date):
-    12:53:03 some spoken phrase
+Nothing is sent anywhere; records stay on this computer. Records can contain
+private text from any app, so treat the logs folder as sensitive.
 
 Usage:
-    python talkback_logger.py                      # live mode (runs forever)
-    python talkback_logger.py --replay FILE --out OUT_DIR [--today YYYY-MM-DD]   # test mode
+    python talkback_logger.py                       # live mode, runs until stopped
+    python talkback_logger.py --replay FILE --out OUT_DIR [--today YYYY-MM-DD]
+
+Environment (live mode):
+    ADB_PATH        adb executable (default: `adb` found on PATH)
+    ANDROID_SERIAL  the one device to follow (required if several are attached)
+    TALKBACK_ADB / TALKBACK_SERIAL are accepted as fallbacks for older setups.
 """
 import argparse
+import datetime as dt
+from pathlib import Path
+import re
 import collections
 import json
 import logging
-import logging.handlers
 import os
-import re
-import subprocess
+import shutil
 import sys
+import subprocess
 import threading
-import time
-from datetime import datetime, timedelta, date
+from logging.handlers import RotatingFileHandler
 
-# ----------------------------- settings -----------------------------
-ADB_PATH = os.environ.get("ADB_PATH") or "adb"
-ANDROID_SERIAL = os.environ.get("ANDROID_SERIAL") or None
-RETRY_SECONDS = 5                      # wait between retries / device polls
-WATCHDOG_SECONDS = 10                  # how often to verify the device is still attached
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(BASE_DIR, "logs")
-DEFAULT_OUT = LOG_DIR                  # daily files are written into this directory
-DEFAULT_STATE = os.path.join(LOG_DIR, "logger-state.json")
-RUN_LOG = os.path.join(LOG_DIR, "logger-run.log")
-RUN_LOG_MAX_BYTES = 1024 * 1024        # 1 MB rotation for the run log
-# --------------------------------------------------------------------
+RETRY_SECONDS = 5
+WATCH_SECONDS = 10
+ADB_TIMEOUT = 10
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
-log = logging.getLogger("tblogger")
+LOG = logging.getLogger('talkback_logger')
 
-# Example: "10-18 12:53:03.070 V/talkback: SpeechControllerImpl(17287): Speaking fragment text="...", utteranceId=talkback_90, ..."
-LINE_RE = re.compile(r"^(?:(?P<year>\d{4})-)?(?P<stamp>\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) [VDIWEF]/(?P<body>talkback(?=\s*[:(]).*)$")
-SPEAK_RE = re.compile(r'Speaking fragment text="(.*)", utteranceId=(\S+?),')
+# `adb logcat -v time -v year` prints `YYYY-MM-DD HH:MM:SS.mmm`; plain `-v time` omits the year.
+# Both are accepted so saved logs from either format can be replayed.
+LINE_RE = re.compile(r'^(?:(\d{4})-)?(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d{3}) [VDIWEF]/(.*)$')
+# The utterance id may or may not be followed by more fields (`, queueMode=...`).
+SPEAK_RE = re.compile(r'Speaking fragment text="(.*)", utteranceId=([^\s,]+)')
 HEAD_RE = re.compile(r'Speaking fragment text="(.*)$')
 
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+class Parser:
+    def __init__(self, today=None):
+        self.today = today
+        self.pending = None
 
-def setup_logging(console):
-    os.makedirs(LOG_DIR, exist_ok=True)
-    log.setLevel(logging.INFO)
-    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-    fh = logging.handlers.RotatingFileHandler(
-        RUN_LOG, maxBytes=RUN_LOG_MAX_BYTES, backupCount=1, encoding="utf-8")
-    fh.setFormatter(fmt)
-    log.addHandler(fh)
-    if console:
-        sh = logging.StreamHandler(sys.stderr)
-        sh.setFormatter(fmt)
-        log.addHandler(sh)
-
-
-class Recorder:
-    """Parses logcat lines, de-duplicates, and appends formatted records."""
-
-    def __init__(self, out_dir, state_path, today=None):
-        self.out_dir = out_dir
-        self.state_path = state_path
-        self.today = today or date.today()
-        self.state = {"last_ts": "", "last_keys": [], "last_date": ""}
-        self.recent = collections.deque(maxlen=500)   # in-run duplicate guard
-        self.recent_set = set()
-        self.pending = None  # (datetime, prefix, text) for multi-line fragments
-        self._load_state()
-        os.makedirs(out_dir, exist_ok=True)
-        self.fh = None
-        self.fh_day = None
-
-    def _load_state(self):
-        try:
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            for k in self.state:
-                if k in data:
-                    self.state[k] = data[k]
-        except FileNotFoundError:
-            pass
-        except Exception as e:  # corrupt state: start fresh but keep going
-            log.warning("state file unreadable (%s); starting fresh", e)
-
-    def _save_state(self):
-        tmp = self.state_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.state, f)
-        os.replace(tmp, self.state_path)
-
-    def _make_dt(self, m):
-        if m['year']:
-            try:
-                return datetime.strptime(m['year'] + '-' + m['stamp'], '%Y-%m-%d %H:%M:%S.%f')
-            except ValueError:
-                return None
-        mo, d, h, mi, s, ms = (int(x) for x in re.findall(r'\d+', m['stamp']))
-        now = datetime.combine(self.today, datetime.min.time()) + timedelta(hours=12)
-        year = self.today.year
-        try:
-            dt = datetime(year, mo, d, h, mi, s, ms * 1000)
-        except ValueError:
-            return None
-        # A log date far in the future means it belongs to the previous year (year boundary).
-        if dt > now + timedelta(days=2):
-            try:
-                dt = dt.replace(year=year - 1)
-            except ValueError:
-                return None
-        return dt
-
-    def close(self):
-        try:
-            if self.fh:
-                self.fh.close()
-        except Exception:
-            pass
-        self.fh = None
-        self.fh_day = None
-
-    def _file_for(self, day):
-        if self.fh_day != day:
-            self.close()
-            self.fh = open(os.path.join(self.out_dir, day + ".txt"), "a",
-                           encoding="utf-8", newline="\n")
-            self.fh_day = day
-        return self.fh
-
-    def feed(self, raw):
-        """Process one logcat line (str, without newline)."""
-        m = LINE_RE.match(raw)
-        if not m:
-            return
-        rest = m['body']
-        marker = 'Speaking fragment text='
-        # continuation of a multi-line fragment
-        if self.pending is not None:
-            pending_dt, prefix, first = self.pending
-            if marker not in rest and rest.startswith(prefix) and self._make_dt(m) == pending_dt:
-                text = first + " " + rest[len(prefix):]
-                sm = SPEAK_RE.search(marker + '"' + text)
-                if sm:
-                    self._emit(self.pending[0], sm.group(1), sm.group(2))
-                    self.pending = None
-                else:
-                    self.pending = (self.pending[0], self.pending[1], text)
-                return
-            self._flush_pending()
-        idx = rest.find(marker)
-        if idx < 0:
-            return
-        dt = self._make_dt(m)
-        if dt is None:
-            return
-        sm = SPEAK_RE.search(rest)
-        if sm:
-            self._emit(dt, sm.group(1), sm.group(2))
-            return
-        hm = HEAD_RE.search(rest)
-        if hm:
-            self.pending = (dt, rest[:idx], hm.group(1))
-
-    def _flush_pending(self):
-        if self.pending is not None:
-            dt, _, text = self.pending
-            self.pending = None
-            # Fragment never completed (e.g. continuation lines filtered out): keep the visible part.
-            self._emit(dt, text + " [partial]", "partial")
+    def timestamp(self, match):
+        today = self.today or dt.date.today()
+        parts = list(map(int, match.groups()[1:7]))
+        if match[1]:
+            # The phone printed the year; trust it. Invalid dates raise ValueError.
+            year = int(match[1])
+        else:
+            boundary = dt.datetime.combine(today, dt.time(12)) + dt.timedelta(days=2)
+            # Compare month/day before construction so last year's leap day works.
+            year = today.year
+            if tuple(parts) > (boundary.month, boundary.day, boundary.hour, boundary.minute, boundary.second, boundary.microsecond // 1000) and boundary.year == today.year:
+                year -= 1
+        stamp = dt.datetime(year, *parts[:5], parts[5] * 1000)
+        return stamp.strftime('%Y-%m-%d %H:%M:%S.') + '%03d' % parts[5]
 
     def flush(self):
-        self._flush_pending()
+        if self.pending is None:
+            return []
+        stamp, prefix, fragment = self.pending
+        self.pending = None
+        text = ' '.join(HEAD_RE.search(fragment)[1].split())
+        return [(stamp, 'partial', text + ' [partial]')] if text else []
 
-    def _emit(self, dt, text, utt):
-        text = " ".join(text.split())
-        if not text:
-            return
-        ts = dt.strftime("%Y-%m-%d %H:%M:%S.") + "%03d" % (dt.microsecond // 1000)
-        key = "%s|%s" % (utt, text)
-        last = self.state["last_ts"]
-        if last:
-            if ts < last:
+    def feed(self, line):
+        result = []
+        match = LINE_RE.match(line)
+        if not match:
+            return self.flush()
+        try:
+            stamp = self.timestamp(match)
+        except ValueError:
+            return self.flush()
+        body = match[8]
+        marker = 'Speaking fragment text="'
+        if self.pending:
+            old_stamp, prefix, fragment = self.pending
+            if body.startswith(prefix) and marker not in body:
+                fragment += ' ' + body[len(prefix):]
+                speech = SPEAK_RE.search(fragment)
+                if speech:
+                    self.pending = None
+                    text = ' '.join(speech[1].split())
+                    return [(old_stamp, speech[2], text)] if text else []
+                self.pending = (old_stamp, prefix, fragment)
+                return []
+            result.extend(self.flush())
+        speech = SPEAK_RE.search(body)
+        if speech:
+            text = ' '.join(speech[1].split())
+            if text:
+                result.append((stamp, speech[2], text))
+        elif marker in body:
+            index = body.index(marker)
+            self.pending = (stamp, body[:index], body[index:])
+        return result
+
+
+class Store:
+    def __init__(self, folder, state_path=None):
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.state_path = Path(state_path) if state_path else self.folder / 'logger-state.json'
+        self.state = {'last_ts': '', 'last_keys': [], 'last_date': ''}
+        self.handle = None
+        self.open_date = None
+        self.recent = collections.deque()
+        self.recent_set = set()
+        self.dirty = False
+        self.pending_write = None
+        try:
+            state = json.loads(self.state_path.read_text(encoding='utf-8'))
+            assert isinstance(state, dict)
+            assert isinstance(state['last_ts'], str)
+            assert re.fullmatch(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}', state['last_ts'])
+            dt.datetime.strptime(state['last_ts'], '%Y-%m-%d %H:%M:%S.%f')
+            assert isinstance(state['last_keys'], list) and all(isinstance(k, str) for k in state['last_keys'])
+            assert state['last_date'] == state['last_ts'][:10]
+            self.state = state
+        except (OSError, ValueError, KeyError, TypeError, AssertionError):
+            LOG.warning('state missing or invalid; starting fresh')
+
+    def save(self):
+        temporary = self.state_path.with_name(self.state_path.name + '.tmp')
+        with temporary.open('w', encoding='utf-8', newline='\n') as output:
+            json.dump(self.state, output, ensure_ascii=False)
+            output.write('\n')
+            output.flush()
+        os.replace(temporary, self.state_path)
+        self.dirty = False
+
+    def write(self, record):
+        if self.pending_write:
+            self.complete_pending()
+        if self.dirty:
+            self.save()
+        stamp, utterance, text = record
+        key = utterance + '|' + text
+        second_key = (stamp[:19], utterance, text)
+        last = self.state['last_ts']
+        if stamp < last or (stamp == last and key in self.state['last_keys']) or second_key in self.recent_set:
+            return False
+        date = stamp[:10]
+        if date != self.open_date:
+            if self.handle:
+                self.handle.close()
+                self.handle = None
+            self.handle = (self.folder / (date + '.txt')).open('a', encoding='utf-8', newline='\n')
+            self.open_date = date
+        self.handle.write(stamp[11:19] + ' ' + text + '\n')
+        self.pending_write = record
+        self.complete_pending()
+        return True
+
+    def complete_pending(self):
+        stamp, utterance, text = self.pending_write
+        key = utterance + '|' + text
+        second_key = (stamp[:19], utterance, text)
+        last = self.state['last_ts']
+        date = stamp[:10]
+        self.handle.flush()
+        self.state = {'last_ts': stamp, 'last_keys': self.state['last_keys'] + [key] if stamp == last else [key], 'last_date': date}
+        self.recent.append(second_key)
+        self.recent_set.add(second_key)
+        if len(self.recent) > 500:
+            self.recent_set.remove(self.recent.popleft())
+        self.dirty = True
+        self.pending_write = None
+        self.save()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        try:
+            if self.pending_write:
+                self.complete_pending()
+            if self.dirty:
+                self.save()
+        finally:
+            if self.handle:
+                self.handle.close()
+
+
+def devices(adb):
+    result = subprocess.run([adb, 'devices'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=ADB_TIMEOUT, creationflags=NO_WINDOW, check=True)
+    lines = result.stdout.decode('utf-8', 'replace').splitlines()
+    return [parts[0] for line in lines[1:] if len(parts := line.split()) >= 2 and parts[1] == 'device']
+
+
+def watch_device(adb, serial, child, done):
+    while not done.wait(WATCH_SECONDS):
+        try:
+            if serial not in devices(adb):
+                LOG.info('device detached')
+                if child.poll() is None:
+                    child.kill()
                 return
-            if ts == last and key in self.state["last_keys"]:
-                return
-        rkey = (ts[:19], utt, text)
-        if rkey in self.recent_set:
-            return
-        if len(self.recent) == self.recent.maxlen:
-            self.recent_set.discard(self.recent[0])
-        self.recent.append(rkey)
-        self.recent_set.add(rkey)
-
-        day = dt.strftime("%Y-%m-%d")
-        fh = self._file_for(day)
-        fh.write("%s %s\n" % (dt.strftime("%H:%M:%S"), text))
-        fh.flush()
-        self.state["last_date"] = day
-        if ts == last:
-            self.state["last_keys"].append(key)
-        else:
-            self.state["last_ts"] = ts
-            self.state["last_keys"] = [key]
-        self._save_state()
-
-
-# ----------------------------- adb helpers -----------------------------
-def adb_devices():
-    """Return list of serials in 'device' state."""
-    try:
-        out = subprocess.run([ADB_PATH, "devices"], capture_output=True, timeout=15,
-                             creationflags=NO_WINDOW).stdout.decode("utf-8", "replace")
-    except Exception as e:
-        log.warning("adb devices failed: %s", e)
-        return []
-    serials = []
-    for ln in out.splitlines()[1:]:
-        parts = ln.split()
-        if len(parts) >= 2 and parts[1] == "device":
-            serials.append(parts[0])
-    return serials
-
-
-def pick_device(preferred=None):
-    serials = adb_devices()
-    if preferred:
-        return preferred if preferred in serials else None
-    if len(serials) > 1:
-        log.warning("Multiple devices connected; set ANDROID_SERIAL to choose one")
-    return serials[0] if len(serials) == 1 else None
-
-
-def follow(rec, serial):
-    """Follow logcat for one device until it ends. Buffered history is included at start."""
-    cmd = [ADB_PATH, "-s", serial, "logcat", "-v", "time", "-v", "year", "talkback:V", "*:S"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            creationflags=NO_WINDOW)
-    stop = threading.Event()
-
-    def watchdog():
-        while not stop.wait(WATCHDOG_SECONDS):
-            if serial not in adb_devices():
-                log.info("device %s detached; stopping logcat", serial)
+        except Exception:
+            LOG.warning('device check failed')
+            # Break a potentially wedged stream, then let the outer loop retry.
+            if child.poll() is None:
                 try:
-                    proc.kill()
-                except Exception:
+                    child.kill()
+                except OSError:
                     pass
-                return
+            return
 
-    t = threading.Thread(target=watchdog, daemon=True)
-    t.start()
-    try:
-        for chunk in iter(proc.stdout.readline, b""):
-            line = chunk.decode("utf-8", "replace").rstrip("\r\n")
+
+def write_records(store, records, stopping):
+    for record in records:
+        while not stopping.is_set():
             try:
-                rec.feed(line)
-            except Exception as e:
-                log.exception("line processing error: %s", e)
+                store.write(record)
+                break
+            except Exception:
+                LOG.error('record write failed; will retry')
+                stopping.wait(RETRY_SECONDS)
+
+
+def collect(adb, serial, store, stopping, today=None):
+    done = threading.Event()
+    parser = Parser(today)
+    monitor = None
+    monitor_started = False
+    child = subprocess.Popen([adb, '-s', serial, 'logcat', '-v', 'time', '-v', 'year', 'talkback:V', '*:S'],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    try:
+        monitor = threading.Thread(target=watch_device, args=(adb, serial, child, done), daemon=True)
+        monitor.start()
+        monitor_started = True
+        while not stopping.is_set():
+            raw = child.stdout.readline()
+            if not raw:
+                break
+            try:
+                records = parser.feed(raw.decode('utf-8', 'replace').rstrip('\r\n'))
+                write_records(store, records, stopping)
+            except Exception:
+                LOG.warning('input line processing failed')
     finally:
-        stop.set()
-        rec.flush()
+        done.set()
         try:
-            proc.kill()
+            write_records(store, parser.flush(), stopping)
+        finally:
+            try:
+                if child.poll() is None:
+                    try:
+                        child.kill()
+                    except OSError:
+                        pass
+                child.wait(timeout=ADB_TIMEOUT)
+            finally:
+                try:
+                    child.stdout.close()
+                finally:
+                    if monitor_started:
+                        monitor.join(timeout=ADB_TIMEOUT + 1)
+                    LOG.info('logcat stream ended; will retry')
+
+
+def configure_logging(folder, console=False):
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(Path(folder) / 'logger-run.log', maxBytes=1048576,
+                                  backupCount=1, encoding='utf-8')
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+    LOG.addHandler(handler)
+    if console:
+        stream = logging.StreamHandler(sys.stderr)
+        stream.setFormatter(handler.formatter)
+        LOG.addHandler(stream)
+    LOG.setLevel(logging.INFO)
+    LOG.propagate = False
+
+
+def run_live(adb, preferred, store, stopping):
+    while not stopping.is_set():
+        try:
+            available = devices(adb)
+            serial = None
+            if preferred:
+                serial = preferred if preferred in available else None
+            elif len(available) == 1:
+                serial = available[0]
+            elif len(available) > 1:
+                # Never guess which phone to record when several are attached.
+                LOG.warning('multiple devices connected; set ANDROID_SERIAL to choose one')
+            if serial:
+                preferred = serial  # do not switch phones during reconnects
+                LOG.info('device connected: %s', serial)
+                collect(adb, serial, store, stopping)
         except Exception:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-
-
-def run_live(out_dir, state_path):
-    log.info("logger started (pid %d)", os.getpid())
-    rec = None
-    preferred = ANDROID_SERIAL
-    while True:
-        try:
-            if rec is None:
-                rec = Recorder(out_dir, state_path)
-            serial = pick_device(preferred)
-            if not serial:
-                time.sleep(RETRY_SECONDS)
-                continue
-            preferred = serial  # do not switch phones during reconnects
-            log.info("device connected: %s", serial)
-            follow(rec, serial)
-            log.info("logcat stream ended; will retry")
-        except Exception as e:
-            log.exception("unexpected error: %s", e)
-        time.sleep(RETRY_SECONDS)
-
-
-def run_replay(path, out_dir, state_path, today):
-    rec = Recorder(out_dir, state_path, today=today)
-    n = 0
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            rec.feed(line.rstrip("\r\n"))
-            n += 1
-    rec.flush()
-    rec.close()
-    print("replayed %d lines -> %s" % (n, out_dir))
+            LOG.warning('connection or stream failed; will retry')
+        stopping.wait(RETRY_SECONDS)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--replay", help="read a saved logcat file instead of a live phone (test mode)")
-    ap.add_argument("--out", default=DEFAULT_OUT, help="output directory for daily files")
-    ap.add_argument("--state", help="state file path (default: derived from --out in test mode)")
-    ap.add_argument("--today", help="override today's date (YYYY-MM-DD) for year inference")
-    ap.add_argument("--console", action="store_true", help="also log to stderr")
-    a = ap.parse_args()
-    if a.replay:
-        state = a.state or (a.out.rstrip("\\/") + ".state.json")
-        today = datetime.strptime(a.today, "%Y-%m-%d").date() if a.today else None
-        run_replay(a.replay, a.out, state, today)
-        return
-    setup_logging(a.console)
-    run_live(a.out, a.state or DEFAULT_STATE)
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--replay', type=Path)
+    cli.add_argument('--out', type=Path, default=Path(__file__).resolve().parent / 'logs')
+    cli.add_argument('--state', type=Path, help='state file path (default: logger-state.json inside --out)')
+    cli.add_argument('--today', type=dt.date.fromisoformat)
+    cli.add_argument('--console', action='store_true', help='also write the run log to stderr')
+    args = cli.parse_args()
+    if args.today and not args.replay:
+        cli.error('--today requires --replay')
+    if args.replay and args.out.resolve() == (Path(__file__).resolve().parent / 'logs').resolve():
+        cli.error('--replay requires a separate --out directory')
+    configure_logging(args.out, args.console)
+    LOG.info('logger started (pid %s)', os.getpid())
+    if args.replay:
+        parser = Parser(args.today)
+        with Store(args.out, args.state) as store, args.replay.open('rb') as source:
+            for raw in source:
+                for record in parser.feed(raw.decode('utf-8', 'replace').rstrip('\r\n')):
+                    store.write(record)
+            for record in parser.flush():
+                store.write(record)
+    else:
+        adb = os.environ.get('ADB_PATH') or os.environ.get('TALKBACK_ADB') or shutil.which('adb')
+        if not adb:
+            LOG.error('adb not found; set ADB_PATH or update PATH')
+            raise SystemExit(1)
+        serial = os.environ.get('ANDROID_SERIAL') or os.environ.get('TALKBACK_SERIAL') or None
+        with Store(args.out, args.state) as store:
+            try:
+                run_live(adb, serial, store, threading.Event())
+            except KeyboardInterrupt:
+                LOG.info('logger stopped')
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
