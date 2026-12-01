@@ -10,6 +10,8 @@ import android.os.SystemClock;
 import android.text.Spanned;
 import android.text.style.ClickableSpan;
 import android.util.DisplayMetrics;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -540,7 +542,7 @@ class Nav {
             if (!talkBackOn()) return Server.error("mode=swipe needs TalkBack on (use mode=tbx instead)");
             JSONObject p = new JSONObject();
             p.put("dir", next ? "right" : "left");
-            JSONObject r = swipe(p);
+            JSONObject r = touchGesture("/focus/swipe", p);
             r.put("mode", "swipe");
             r.put("previous", info.get("previous"));
             return r;
@@ -1197,24 +1199,119 @@ class Nav {
         return r;
     }
 
-    JSONObject swipe(JSONObject params) throws Exception {
-        // v0.1.13: no package-based gesture refusal (allow_gesture accepted for compatibility); the danger-phrase
-        // lock is still enforced for action endpoints by the server.
-        String dir = params.optString("dir", "right");
-        boolean right = !"left".equalsIgnoreCase(dir);
-        DisplayMetrics dm = svc.getResources().getDisplayMetrics();
-        float y = dm.heightPixels * 0.6f;
-        float x1 = dm.widthPixels * (right ? 0.2f : 0.8f);
-        float x2 = dm.widthPixels * (right ? 0.8f : 0.2f);
-        Path p = new Path();
-        p.moveTo(x1, y);
-        p.lineTo(x2, y);
-        GestureDescription g = new GestureDescription.Builder()
-                .addStroke(new GestureDescription.StrokeDescription(p, 0, 150))
-                .build();
+    JSONObject touchGesture(String action, JSONObject params) throws Exception {
+        DisplayMetrics dm = new DisplayMetrics();
+        svc.getSystemService(WindowManager.class).getDefaultDisplay().getRealMetrics(dm);
+        String dir = null;
+        int fingers = 1;
+        TouchPlan.Stroke[] plan;
+        boolean drag = action.equals("/focus/drag");
+        boolean doubleTap = action.equals("/focus/double-tap");
+        boolean legacySwipe = false;
+        try {
+            if (action.equals("/focus/swipe")) {
+                dir = params.optString("dir", "right").toLowerCase(Locale.ROOT);
+                fingers = TouchPlan.boundedInt(params.optString("fingers", "1"), "fingers", 1, 3);
+                plan = TouchPlan.swipe(dir, fingers, dm.widthPixels, dm.heightPixels);
+                legacySwipe = fingers == 1 && (dir.equals("left") || dir.equals("right"));
+            } else if (drag) {
+                String duration = params.optString("duration_ms", "2250");
+                if (params.has("points")) {
+                    if (params.has("x1") || params.has("y1") || params.has("x2") || params.has("y2")) {
+                        return Server.error("use either points or x1,y1,x2,y2");
+                    }
+                    plan = TouchPlan.dragPath(params.optString("points", ""), duration, dm.widthPixels, dm.heightPixels);
+                } else {
+                    plan = TouchPlan.dragPhases(TouchPlan.drag(params.optString("x1", null), params.optString("y1", null),
+                            params.optString("x2", null), params.optString("y2", null), duration, dm.widthPixels, dm.heightPixels));
+                }
+            } else {
+                plan = new TouchPlan.Stroke[]{TouchPlan.tap(params.optString("x", null), params.optString("y", null),
+                        dm.widthPixels, dm.heightPixels)};
+            }
+        } catch (IllegalArgumentException e) {
+            return Server.error(e.getMessage());
+        }
+        if (drag && Build.VERSION.SDK_INT < 26) return Server.error("touch exploration drag requires Android 8+");
+        if (fingers == 3 && Build.VERSION.SDK_INT < 30) return Server.error("three-finger gestures require Android 11+");
+        if (!legacySwipe && !svc.getSystemService(AccessibilityManager.class).isTouchExplorationEnabled()) {
+            return Server.error("touch exploration must be enabled");
+        }
+
+        if (doubleTap) {
+            String expect = params.optString("expect", "").trim();
+            if (expect.isEmpty()) return Server.error("double-tap requires expected focus label");
+            AccessibilityNodeInfo current = findA11yFocus();
+            if (current == null || (!expect.contentEquals(current.getText() == null ? "" : current.getText())
+                    && !expect.contentEquals(current.getContentDescription() == null ? "" : current.getContentDescription())
+                    && !expect.equals(childText(current)))) {
+                return Server.error("expected focus label did not match");
+            }
+        }
+        GestureDescription.Builder builder = new GestureDescription.Builder();
+        String result;
+        if (drag) {
+            // First let TalkBack enter touch exploration, then move the same pointer without lifting it.
+            GestureDescription.StrokeDescription stroke = null;
+            TouchPlan.Stroke[] phases = plan;
+            result = "rejected";
+            for (int i = 0; i < phases.length; i++) {
+                TouchPlan.Stroke phase = phases[i];
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                Path path = touchPath(phase);
+                stroke = i == 0 ? new GestureDescription.StrokeDescription(path, 0, phase.durationMs, true)
+                        : stroke.continueStroke(path, 0, phase.durationMs, i < phases.length - 1);
+                result = dispatchTouch(new GestureDescription.Builder().addStroke(stroke).build(), phase.durationMs);
+                if (!result.equals("completed")) {
+                    if (i > 0 && result.equals("rejected")) result = "continuation_rejected";
+                    break;
+                }
+            }
+        } else {
+            for (TouchPlan.Stroke stroke : plan) {
+                builder.addStroke(new GestureDescription.StrokeDescription(touchPath(stroke), 0, stroke.durationMs));
+            }
+            int duration = plan[0].durationMs;
+            if (doubleTap) {
+                builder.addStroke(new GestureDescription.StrokeDescription(touchPath(plan[0]),
+                        duration + TouchPlan.DOUBLE_TAP_GAP_MS, duration));
+                duration = duration * 2 + TouchPlan.DOUBLE_TAP_GAP_MS;
+            }
+            result = dispatchTouch(builder.build(), duration);
+        }
+        boolean completed = result.equals("completed");
+        JSONObject info = new JSONObject();
+        if (dir != null) info.put("dir", dir);
+        info.put("fingers", fingers);
+        info.put("dispatched", !result.equals("rejected"));
+        info.put("completed", completed);
+        info.put("gesture_status", result);
+        info.put("method", "dispatchGesture");
+        Thread.sleep(300); // callback confirms injection, not TalkBack's recognition or focus movement
+        JSONObject r = focusResult(completed, info);
+        JSONObject node = r.optJSONObject("node");
+        String label = null;
+        if (node != null) {
+            for (String key : new String[]{"contentDescription", "text", "childText"}) {
+                String candidate = node.optString(key, "");
+                if (!node.isNull(key) && !candidate.trim().isEmpty()) { label = candidate; break; }
+            }
+        }
+        r.put("focus_text", label != null ? label : JSONObject.NULL);
+        return r;
+    }
+
+    private static Path touchPath(TouchPlan.Stroke stroke) {
+        Path path = new Path();
+        path.moveTo(stroke.x1, stroke.y1);
+        if (stroke.x1 != stroke.x2 || stroke.y1 != stroke.y2) path.lineTo(stroke.x2, stroke.y2);
+        return path;
+    }
+
+    private String dispatchTouch(GestureDescription gesture, int durationMs) throws InterruptedException {
         final CountDownLatch latch = new CountDownLatch(1);
         final boolean[] completed = {false};
-        boolean dispatched = svc.dispatchGesture(g, new AccessibilityService.GestureResultCallback() {
+        boolean dispatched = svc.dispatchGesture(gesture, new AccessibilityService.GestureResultCallback() {
             @Override
             public void onCompleted(GestureDescription d) {
                 completed[0] = true;
@@ -1226,14 +1323,9 @@ class Nav {
                 latch.countDown();
             }
         }, null);
-        if (dispatched) latch.await(3, TimeUnit.SECONDS);
-        JSONObject info = new JSONObject();
-        info.put("dir", right ? "right" : "left");
-        info.put("dispatched", dispatched);
-        info.put("completed", completed[0]);
-        info.put("method", "dispatchGesture");
-        sleep(300); // let TalkBack move focus
-        return focusResult(dispatched && completed[0], info);
+        if (!dispatched) return "rejected";
+        if (!latch.await(durationMs + 1000L, TimeUnit.MILLISECONDS)) return "timeout";
+        return completed[0] ? "completed" : "cancelled";
     }
 
     // ---------------------------------------------------------------- 2. focus/to

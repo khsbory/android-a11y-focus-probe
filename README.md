@@ -28,7 +28,7 @@ adb forward tcp:18889 tcp:18889
 curl --fail http://127.0.0.1:18889/health
 ```
 
-The table describes v0.1.18. Supply the `X-Artemis-Token` header except for status probes. Use JSON for structured inputs. Treat even read-only output as potentially sensitive; never send credentials or run state-changing calls on sensitive screens.
+The table describes v0.1.21. Supply the `X-Artemis-Token` header except for status probes. Use JSON for structured inputs. Treat even read-only output as potentially sensitive; never send credentials or run state-changing calls on sensitive screens.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
@@ -36,7 +36,8 @@ The table describes v0.1.18. Supply the `X-Artemis-Token` header except for stat
 | GET | `/focus/current`, `/popup` | Current accessibility focus or dialog summary |
 | GET or POST | `/inspect` | Inspect visible window and node properties |
 | POST | `/focus/first`, `/focus/last`, `/focus/next`, `/focus/prev` | Traverse focus; next/previous can filter by category |
-| POST | `/focus/to`, `/focus/swipe` | Focus a matching target or dispatch a navigation gesture |
+| POST | `/focus/to` | Focus a matching target |
+| POST | `/focus/swipe`, `/focus/drag`, `/focus/tap`, `/focus/double-tap` | Inject TalkBack-style touch gestures (see below) |
 | POST | `/sweep`, `/sweep/stop` | Start or stop bounded traversal (scrolling is opt-in) |
 | GET | `/sweep/last` | Read the most recent sweep result |
 | POST | `/scroll` | Scroll a container |
@@ -45,6 +46,16 @@ The table describes v0.1.18. Supply the `X-Artemis-Token` header except for stat
 | POST | `/type`, `/global` | Test text input in the built-in demo only, or run supported system navigation |
 | GET | `/guard/status`, `/fix/ghost-pointers/info` | Guard status or experimental diagnostic information |
 | POST | `/guard/reset`, `/fix/ghost-pointers` | Guard reset or experimental gesture diagnostic, not needed for ordinary audits |
+
+### Touch gestures (v0.1.21)
+
+All gesture endpoints require POST and the token. `/focus/drag`, `/focus/tap` and `/focus/double-tap` need touch exploration to be on; the one-finger left/right swipe works without it, so with TalkBack off the swipe can reach the app itself. The danger-phrase guard scans before and after every gesture and refuses requests while the lock is set. Coordinates are integer pixels of the default display.
+
+- `/focus/swipe?dir=right|left|up|down&fingers=1|3`: default `right`, one finger. Three-finger left/right swipes (Android 11+) change the reading control; what each gesture does depends on the user's TalkBack gesture settings.
+- `/focus/drag`: Android 8+. Holds at the start point for 550 ms, moves without lifting, dwells 300 ms at the end, then lifts. Use `{"x1","y1","x2","y2","duration_ms"}` or `{"points":"x,y;x,y;...","duration_ms"}` with 2 to 5 points visited by the same finger (not both forms). `duration_ms` is 1500-3000 (default 2250), applied per segment for `points`. Allow 25 s or more for the HTTP response on the longest path.
+- `/focus/tap {"x","y"}`: a single touch at the point.
+- `/focus/double-tap {"x","y","expect"}`: touches the same point twice, 120 ms apart, only if the current focus name exactly equals `expect`. It can change app state; confirm the item is safe first.
+- Responses report the accessibility focus after the action (`node`, `focus_text`, which is not a recording of TalkBack speech) plus `performed` and `gesture_status` (`completed`, `rejected`, `cancelled`, `timeout`, `continuation_rejected`). These describe input injection and do not guarantee the destination was reached.
 
 When finished, run `adb forward --remove tcp:18889` and disable the helper in Accessibility Settings.
 

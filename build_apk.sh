@@ -106,8 +106,8 @@ ZIPALIGN="$(_tool zipalign)"
 APKSIGNER="$(_tool apksigner)"
 
 # 3. Version
-VERSION_CODE=19
-VERSION_NAME="0.1.18"
+VERSION_CODE=22
+VERSION_NAME="0.1.21"
 
 echo "=================================================="
 echo " Building ArtemisHelperMin.apk"

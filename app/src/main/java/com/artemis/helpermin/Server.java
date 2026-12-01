@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicLong;
 class Server extends Thread {
 
     private static final String TAG = "HelperMin";
-    static final String VERSION = "0.1.18";
+    static final String VERSION = "0.1.21";
     private static final int IO_TIMEOUT_MS = 5000;      // socket read/write timeout
     private static final long BINDER_BUDGET_MS = 8000;  // max time for accessibility work per request
     private static final int MAX_STUCK = 3;             // abandoned (still blocked) binder threads allowed
@@ -127,6 +127,7 @@ class Server extends Thread {
                 send(out, 400, error("bad request"));
                 return;
             }
+            String method = parts[0];
             String target = parts[1];
             final String httpMethod = parts[0].toUpperCase(Locale.ROOT);
 
@@ -217,10 +218,15 @@ class Server extends Thread {
                 send(out, 503, error("accessibility service not connected"));
                 return;
             }
-            if (!path.matches("/focus/(current|next|prev|swipe|to|first|last)|/activate|/activate/read|/act/at-text"
+            if (!path.matches("/focus/(current|next|prev|swipe|drag|tap|double-tap|to|first|last)|/activate|/activate/read|/act/at-text"
                     + "|/actions|/actions/run|/sweep|/sweep/last|/sweep/stop|/inspect|/scroll"
                     + "|/global|/type|/popup|/guard/status|/guard/reset|/fix/ghost-pointers|/fix/ghost-pointers/info")) {
                 send(out, 404, error("unknown endpoint: " + path));
+                return;
+            }
+            final boolean touchGesture = path.matches("/focus/(swipe|drag|tap|double-tap)");
+            if (touchGesture && !method.equals("POST")) {
+                send(out, 405, error("touch gestures require POST"));
                 return;
             }
             if (path.equals("/guard/status")) {
@@ -282,6 +288,7 @@ class Server extends Thread {
             final JSONObject fparams = params;
             long budget = BINDER_BUDGET_MS;
             if (path.equals("/sweep")) budget = Nav.sweepBudgetMs(params);
+            else if (path.equals("/focus/drag")) budget = params.has("points") ? 24000 : 11000;
             else if (path.equals("/scroll")) budget = 30000;
             else if (path.equals("/fix/ghost-pointers")) budget = 6000;
             else if (path.equals("/activate/read")) budget = BINDER_BUDGET_MS + 5000;
@@ -294,7 +301,8 @@ class Server extends Thread {
                     if (!anyKind && !kind.matches("heading|button|link|control")) {
                         return error("bad kind: " + kind + " (heading|button|link|control|any)");
                     }
-                    if (fpath.matches("/focus/(next|prev|first|last)")) { // hack-detect before moving
+                    if (touchGesture && Guard.dangerLock) return Guard.lockedError();
+                    if (touchGesture || fpath.matches("/focus/(next|prev|first|last)")) { // pre-action scan
                         JSONObject d = nav.checkDanger();
                         if (d != null) return d;
                     }
@@ -313,14 +321,17 @@ class Server extends Thread {
                         case "/focus/current": return nav.current();
                         case "/focus/next": rr = anyKind ? nav.step(true) : nav.stepKind(true, kind); break;
                         case "/focus/prev": rr = anyKind ? nav.step(false) : nav.stepKind(false, kind); break;
-                        case "/focus/swipe": rr = nav.swipe(fparams); break;
+                        case "/focus/swipe":
+                        case "/focus/drag":
+                        case "/focus/tap":
+                        case "/focus/double-tap": rr = nav.touchGesture(fpath, fparams); break;
                         case "/focus/to": return nav.focusTo(fparams);
                         case "/activate": rr = nav.activate(fparams); break;
                         case "/act/at-text": rr = nav.actAtText(fparams); break;
                         case "/actions": return nav.listActions(fparams);
                         default: return nav.runAction(fparams);
                     }
-                    if (fpath.matches("/activate|/activate/read|/focus/swipe|/act/at-text") && rr.optBoolean("success")) {
+                    if ((touchGesture || fpath.matches("/activate|/activate/read|/act/at-text")) && rr.optBoolean("success")) {
                         if (fpath.equals("/activate")) Thread.sleep(400); // let the clicked screen/popup appear
                         JSONObject d = nav.checkDanger(); // after: a popup may have appeared
                         if (d != null) {
