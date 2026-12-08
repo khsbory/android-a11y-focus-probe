@@ -64,10 +64,18 @@ You can also run the logger in the foreground: `python -X utf8 tools/talkback-lo
 
 Files are flushed after every line, so another program can read them while the logger runs, as long as it opens them with shared access. Editors that take an exclusive lock can block writing; the logger then logs a generic error and retries.
 
+## Compatibility
+
+Tested on December 8, 2026, on a Galaxy S23 (SM-S911N) running Android 16:
+
+- **Google TalkBack 17.2.0.1032531236:** Supported on this device. With VERBOSE logging enabled and TalkBack restarted, the logger saved 12 lines that covered all 10 focus moves, with no duplicates or partial lines. Multi-line utterances were not observed in this device test.
+- **Samsung TalkBack 16.2.00.12:** Not supported on this device. It did not expose spoken text in logcat after enabling VERBOSE logging and restarting TalkBack. You can install and use Google TalkBack on the same Samsung phone to record speech.
+
 ## How it works
 
-- The logger runs `adb -s SERIAL logcat -v time -v year talkback:V *:S`. The `year` option makes the phone print a four-digit year. Lines without a year (plain `-v time` output, for example in saved logs) are still parsed: the current year is assumed, and a date more than two days past noon today is treated as last year, so a December log read in January lands in the right year. Leap days and impossible dates are handled.
-- Phrases are matched from `Speaking fragment text="...", utteranceId=...`. The tag filter keeps the continuation lines of multi-line phrases so they can be rejoined.
+- The logger streams `adb -s SERIAL logcat -v time -v year` without an ADB tag filter. In live mode, Python ignores lines whose log tag does not start with `talkback`. This includes tags such as `talkback: SpeechControllerImpl`, for which the colon and space are part of the tag. The full stream is not saved. Replay continues to accept any tag in the supplied file.
+- The `year` option makes the phone print a four-digit year. Lines without a year are still parsed: the current year is assumed, and a date more than two days past noon today is treated as last year. Leap days and impossible dates are handled.
+- Phrases are matched from `Speaking fragment text="...", utteranceId=...`. The logger also passes continuation lines with a TalkBack tag to the parser, which can rejoin fragments that share the same tag and process prefix.
 - Duplicates are suppressed after a restart (by timestamp and key) and within one run (same second, same utterance id, same text). Older timestamps than the last record are discarded, so setting the phone clock backwards can hide new records until it catches up.
 - If the phone disconnects, the logger waits and resumes automatically when it returns. Errors are retried after 5 seconds.
 - Appending to the text file and replacing the state file are two separate steps. A power cut between them can duplicate the last line after a restart.
@@ -103,7 +111,7 @@ Run `python` from a plain Python install. Some virtual-environment launchers sta
 ## Limits
 
 - Depends on TalkBack's log format and log level. If a TalkBack or Android update changes the log lines, the parser may need an update.
-- Whether the log filter keeps every continuation line of very long phrases on every device is not guaranteed; incomplete phrases are saved with `[partial]`.
+- Whether every device uses the same tag and process prefix for all lines of a long phrase is not guaranteed; incomplete phrases are saved with `[partial]` when flushed.
 - The phone buffer is finite. Speech that scrolled out of it while the logger was off cannot be recovered.
 - The phone and this computer are assumed to be in the same time zone.
 - If the logger process is force-killed, a phrase still being assembled in memory can be lost.

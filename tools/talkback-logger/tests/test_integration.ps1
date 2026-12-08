@@ -17,8 +17,9 @@ class FixtureAdb {
             Console.WriteLine("fixture\tdevice");
             return;
         }
-        Console.WriteLine("10-21 12:00:00.001 V/talkback: Speaking fragment text=\"synthetic one\", utteranceId=one, x");
-        Console.WriteLine("10-21 12:00:01.001 V/talkback: Speaking fragment text=\"synthetic two\", utteranceId=two, x");
+        Console.WriteLine("10-21 12:00:00.001 V/talkback: SpeechControllerImpl(7): Speaking fragment text=\"synthetic one\", utteranceId=one, x");
+        Console.WriteLine("10-21 12:00:00.002 V/Other(8): Speaking fragment text=\"ignored\", utteranceId=other, x");
+        Console.WriteLine("10-21 12:00:01.001 V/talkback(7): Speaking fragment text=\"synthetic two\", utteranceId=two, x");
         Console.Out.Flush();
         Thread.Sleep(120000);
     }

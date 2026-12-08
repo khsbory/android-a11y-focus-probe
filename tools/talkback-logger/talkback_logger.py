@@ -41,6 +41,8 @@ LOG = logging.getLogger('talkback_logger')
 # `adb logcat -v time -v year` prints `YYYY-MM-DD HH:MM:SS.mmm`; plain `-v time` omits the year.
 # Both are accepted so saved logs from either format can be replayed.
 LINE_RE = re.compile(r'^(?:(\d{4})-)?(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)\.(\d{3}) [VDIWEF]/(.*)$')
+# In -v time, the tag ends at the PID, not at a colon within the tag.
+LIVE_TALKBACK_TAG_RE = re.compile(r'^talkback[^\r\n]*?\(\s*\d+\):')
 # The utterance id may or may not be followed by more fields (`, queueMode=...`).
 SPEAK_RE = re.compile(r'Speaking fragment text="(.*)", utteranceId=([^\s,]+)')
 HEAD_RE = re.compile(r'Speaking fragment text="(.*)$')
@@ -236,7 +238,7 @@ def collect(adb, serial, store, stopping, today=None):
     parser = Parser(today)
     monitor = None
     monitor_started = False
-    child = subprocess.Popen([adb, '-s', serial, 'logcat', '-v', 'time', '-v', 'year', 'talkback:V', '*:S'],
+    child = subprocess.Popen([adb, '-s', serial, 'logcat', '-v', 'time', '-v', 'year'],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
     try:
         monitor = threading.Thread(target=watch_device, args=(adb, serial, child, done), daemon=True)
@@ -247,7 +249,11 @@ def collect(adb, serial, store, stopping, today=None):
             if not raw:
                 break
             try:
-                records = parser.feed(raw.decode('utf-8', 'replace').rstrip('\r\n'))
+                line = raw.decode('utf-8', 'replace').rstrip('\r\n')
+                match = LINE_RE.match(line)
+                if not match or not LIVE_TALKBACK_TAG_RE.match(match[8]):
+                    continue
+                records = parser.feed(line)
                 write_records(store, records, stopping)
             except Exception:
                 LOG.warning('input line processing failed')

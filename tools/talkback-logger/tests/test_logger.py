@@ -149,12 +149,20 @@ class DeviceTests(unittest.TestCase):
         with patch.object(app.subprocess, 'run', return_value=Mock(stdout=devices)):
             self.assertEqual(app.devices('adb'), ['a', 'd'])
         child = Mock()
-        child.stdout = io.BytesIO(b'10-21 12:00:00.000 V/talkback: Speaking fragment text="synthetic", utteranceId=a, x\n')
+        child.stdout = io.BytesIO(
+            b'10-21 12:00:00.000 V/talkback: SpeechControllerImpl(1): Speaking fragment text="synthetic\n'
+            b'10-21 12:00:00.001 V/Other(7): Speaking fragment text="reject me", utteranceId=other, x\n'
+            b'10-21 12:00:00.002 V/talkback: SpeechControllerImpl(1): continuation", utteranceId=a, x\n'
+            b'10-21 12:00:00.003 V/talkback: SpeechControllerImpl(1): Speaking fragment text="synthetic continuation", utteranceId=a, x\n'
+            b'10-21 12:00:01.000 V/talkback(1): Speaking fragment text="unfinished\n'
+        )
         child.poll.return_value = None
         with app.Store(SCRATCH / 'stream') as store:
             with patch.object(app.subprocess, 'Popen', return_value=child) as popen:
                 app.collect('adb', 'a', store, threading.Event(), today=dt.date(2026, 10, 21))
-                self.assertEqual(popen.call_args.args[0], ['adb', '-s', 'a', 'logcat', '-v', 'time', '-v', 'year', 'talkback:V', '*:S'])
+                self.assertEqual((SCRATCH / 'stream/2026-10-21.txt').read_bytes(),
+                                 b'12:00:00 synthetic continuation\n12:00:01 unfinished [partial]\n')
+                self.assertEqual(popen.call_args.args[0], ['adb', '-s', 'a', 'logcat', '-v', 'time', '-v', 'year'])
                 child.kill.assert_called_once()
                 child.wait.assert_called()
         child.reset_mock()
