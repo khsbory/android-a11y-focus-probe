@@ -50,7 +50,7 @@ AI 모델이나 AI 서비스 API는 포함하지 않습니다. Claude Code나 Co
 도구 저장소의 tools/talkback-logger/logs/YYYY-MM-DD.txt(날짜는 폰 시각 기준)에서
 각 제스처 직전의 파일 크기를 기록하고 이후 추가된 줄만 초점과 비교하세요.
 새 줄이 없으면 읽기를 두 번 더 시도한 뒤 ‘미확인’으로 표시하세요. 동작을 반복 실행하지 마세요.
-합성 테스트 화면은 adb exec-out screencap -p로 비교할 수 있습니다. uiautomator dump는 쓰지 마세요.
+점검 중인 화면은 adb exec-out screencap -p로 캡처해 비교하세요. uiautomator dump는 쓰지 마세요.
 다른 앱의 알림이 보이는 캡처나 출처가 불분명한 발화는 AI 서비스에 넘기기 전에 제외하세요.
 개인 계정·금융·인증 화면은 열거나 수집하지 말고, 점검이 끝난 로그는 공유·동기화하지 마세요.
 
@@ -156,7 +156,7 @@ adb forward --remove tcp:18889
 1. 기록기가 실행 중인지 확인하고, 제스처 직전 현재 날짜 로그 파일의 바이트 크기를 기록합니다.
 2. 허용된 제스처를 한 번 보낸 뒤 약 1~2초 기다립니다. 저자 팀의 경험값이며, 기록 완료를 보장하지 않습니다.
 3. 저장한 위치 뒤에 추가된 줄만 `/focus/current`로 확인한 초점과 대조합니다. `focus_text`는 요소 정보이지 발화 기록이 아닙니다. 새 줄이 없으면 읽기만 두 번 더 시도하고, 여전히 없거나 출처가 불분명하면 ‘미확인’으로 남깁니다.
-4. 승인된 합성 화면은 `adb exec-out screencap -p > screen.png`로 캡처해 비교할 수 있습니다(Bash 예시). TalkBack을 방해하는 `adb shell uiautomator dump`는 쓰지 않습니다. 결과는 사람이, 가능하면 스크린리더 사용자가 다시 확인합니다.
+4. 점검 중인 화면은 `adb exec-out screencap -p > screen.png`로 캡처해 비교할 수 있습니다(Bash 예시). TalkBack을 방해하는 `adb shell uiautomator dump`는 쓰지 않습니다. 결과는 사람이, 가능하면 스크린리더 사용자가 다시 확인합니다.
 
 ### 기대할 수 있는 것과 없는 것
 
@@ -240,7 +240,7 @@ authenticate, or change settings using any command.
 In the tool repository, use tools/talkback-logger/logs/YYYY-MM-DD.txt (date by phone time).
 Before each gesture, note the file size, then compare only the appended lines with focus.
 If no line appears, retry the read twice before marking it unverified. Do not repeat the action.
-For synthetic test screens use adb exec-out screencap -p for comparison. Do not use uiautomator dump.
+Capture the screen under test with adb exec-out screencap -p for comparison. Do not use uiautomator dump.
 Filter screenshots with unrelated notifications and speech of unclear origin before sending any material
 to an AI service. Do not open or capture personal account, financial, or authentication screens.
 Do not share or sync the logs after the test.
@@ -383,7 +383,7 @@ Run the [offline synthetic replay](tools/README.md#offline-synthetic-test) witho
 1. Check that the logger is running and note the byte size of the current daily log immediately before the gesture.
 2. Send one approved gesture and wait about 1–2 seconds. This is a starting point from the project team's experience, not a guarantee that logging has finished.
 3. Compare only the lines appended after the saved offset with the focus returned by `/focus/current`. `focus_text` is node information, not a speech log. If no line appears, retry only the read twice. If there is still no line or its origin is unclear, mark it unverified.
-4. On approved synthetic screens, capture a comparison image with `adb exec-out screencap -p > screen.png` (Bash example). Do not use `adb shell uiautomator dump`; it interferes with TalkBack. Have a human, preferably a screen reader user, verify the findings.
+4. Capture the screen under test for comparison with `adb exec-out screencap -p > screen.png` (Bash example). Do not use `adb shell uiautomator dump`; it interferes with TalkBack. Have a human, preferably a screen reader user, verify the findings.
 
 ### What to expect and what not to expect
 
