@@ -11,5 +11,5 @@ Affected files (modified for the standalone probe):
   app/src/main/res/xml/accessibility_service_config.xml
   app/src/main/java/com/artemis/helpermin/TokenReceiver.java
 
-Original AccessBridge material is covered by the MIT LICENSE. This project is
-not affiliated with or endorsed by Google.
+Original material by Hyongsop Kim is covered by the MIT LICENSE.
+This project is not affiliated with or endorsed by Google.

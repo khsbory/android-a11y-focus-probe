@@ -122,7 +122,7 @@ adb forward --remove tcp:18889
 
 ### 저자·라이선스
 
-김형섭(Hyongsop Kim), [AccessBridge](https://accessbridge.co.kr/). 자체 작성 부분은 [MIT 라이선스](LICENSE)를 따르며, [NOTICE](NOTICE)에 표시된 일부 파일에는 [Apache License 2.0](LICENSES/Apache-2.0.txt)이 적용됩니다. Google, TalkBack 또는 Apache의 공식 프로젝트가 아닙니다.
+김형섭(Hyongsop Kim). 자체 작성 부분은 [MIT 라이선스](LICENSE)를 따르며, [NOTICE](NOTICE)에 표시된 일부 파일에는 [Apache License 2.0](LICENSES/Apache-2.0.txt)이 적용됩니다. Google, TalkBack 또는 Apache의 공식 프로젝트가 아닙니다.
 
 [맨 위로](#top)
 
@@ -283,6 +283,6 @@ Run the [offline synthetic replay](tools/README.md#offline-synthetic-test) witho
 
 ### Author and license
 
-Hyongsop Kim (김형섭), [AccessBridge](https://accessbridge.co.kr/). The [MIT License](LICENSE) covers original material. Portions identified in [NOTICE](NOTICE) are under the [Apache License 2.0](LICENSES/Apache-2.0.txt). This is not an official Google, TalkBack, or Apache project.
+Hyongsop Kim (김형섭). The [MIT License](LICENSE) covers original material. Portions identified in [NOTICE](NOTICE) are under the [Apache License 2.0](LICENSES/Apache-2.0.txt). This is not an official Google, TalkBack, or Apache project.
 
 [Back to top](#top)
